@@ -594,6 +594,11 @@ body{font-family:'Noto Sans KR',sans-serif;min-height:100vh;-webkit-font-smoothi
 
 <script>
 // ════════ CONSTANTS ════════
+function escapeHtml(value){
+  const entities={'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'};
+  return String(value).replace(/[&<>"']/g,char=>entities[char]);
+}
+
 const ADMIN_PW = '0000'; // 시연용
 const DKO = ['일','월','화','수','목','금','토'];
 const REORDER = [1,2,3,4,5,6]; // 회원 시간 선택: 월~토
@@ -698,7 +703,8 @@ function slotDate(dow){const d=dayOfWeekDate(dow);return `${d.getMonth()+1}/${d.
 
 function isBlk(day,hour){
   return BLOCKED.some(b=>b.day===day&&b.hour===hour) ||
-         (S.customBlocked||[]).some(b=>b.day===day&&b.hour===hour);
+         (S.customBlocked||[]).some(b=>b.day===day&&b.hour===hour) ||
+         (S.specialSlots||[]).some(b=>b.day===day&&b.hour===hour);
 }
 function isCustomBlk(day,hour){return (S.customBlocked||[]).some(b=>b.day===day&&b.hour===hour);}
 function getBlkLabel(day,hour){
@@ -971,7 +977,7 @@ function runAI(req){
     buildStep1(result.msg);
     showStep('m1');
   } else if(result.type==='ok'){
-    const mySlots = result.assignments.get(req.name)||[];
+    const mySlots = S.confirmed.filter(slot=>slot.name===req.name);
     const reduced = mySlots.length < req.wantSessions;
     req.status='ai_assigned';
     req.assignedSlots=mySlots;
@@ -997,27 +1003,26 @@ function globalReassign(newReq){
   targetRequests.push(newReq);
 
   const targetNames = new Set(targetRequests.map(r=>r.name));
-  S.confirmed = S.confirmed.filter(c=>c.finalConfirmed||!targetNames.has(c.name));
   const fixedTaken = fixedConf.map(c=>({day:c.day,hour:c.hour,name:c.name}));
 
   const assignments = optimalAssign(targetRequests, fixedTaken);
 
-  // S.confirmed 반영
+  const mySlots = assignments.get(newReq.name)||[];
+  if(mySlots.length===0 && !fixedConf.some(slot=>slot.name===newReq.name) && newReq.round<3){
+    const conflicted = (newReq.slots||[]).filter(s=>!isBlk(s.day,s.hour)&&fixedTaken.some(t=>t.day===s.day&&t.hour===s.hour));
+    const cflStr = conflicted.map(s=>`${DKO[s.day]}요일 ${s.hour}시`).join(', ');
+    return{type:'reask', msg:cflStr?`선택하신 ${cflStr}이(가) 이미 확정된 일정과 겹쳐요. 다른 가능한 시간을 추가로 선택해 주세요.`:'선택하신 시간이 모두 꽉 찼어요. 다른 가능한 시간을 추가로 선택해 주세요.'};
+  }
+
+  // 다른 시간 요청이 필요하지 않을 때만 새 초안을 반영한다.
+  S.confirmed = S.confirmed.filter(c=>c.finalConfirmed||!targetNames.has(c.name));
   for(const [name, slots] of assignments){
     slots.forEach(s=>S.confirmed.push({name,day:s.day,hour:s.hour,weekOffset:0,aiAssigned:true}));
     const r = S.requests.find(x=>x.name===name);
     if(r && r.name!==newReq.name){
-      r.assignedSlots=slots;
-      r.reduced=slots.length<r.wantSessions;
+      r.assignedSlots=S.confirmed.filter(slot=>slot.name===name);
+      r.reduced=r.assignedSlots.length<r.wantSessions;
     }
-  }
-
-  const mySlots = assignments.get(newReq.name)||[];
-  if(mySlots.length===0 && newReq.round<3){
-    const conflicted = (newReq.slots||[]).filter(s=>!isBlk(s.day,s.hour)&&fixedTaken.some(t=>t.day===s.day&&t.hour===s.hour));
-    const cflStr = conflicted.map(s=>`${DKO[s.day]}요일 ${s.hour}시`).join(', ');
-    S.confirmed = S.confirmed.filter(c=>c.finalConfirmed||!targetNames.has(c.name));
-    return{type:'reask', msg:cflStr?`선택하신 ${cflStr}이(가) 이미 확정된 일정과 겹쳐요. 다른 가능한 시간을 추가로 선택해 주세요.`:'선택하신 시간이 모두 꽉 찼어요. 다른 가능한 시간을 추가로 선택해 주세요.'};
   }
 
   return{type:'ok', assignments};
@@ -1028,10 +1033,15 @@ function optimalAssign(requests, fixedTaken){
   const globalTaken = [...fixedTaken];
   const assignments = new Map();
   requests.forEach(r=>assignments.set(r.name,[]));
+  const fixedByName = new Map();
+  for (const slot of fixedTaken) {
+    if (!fixedByName.has(slot.name)) fixedByName.set(slot.name,[]);
+    fixedByName.get(slot.name).push(slot);
+  }
 
   // 가용 슬롯 계산 (현재 globalTaken 기준)
   const getAvail = (req)=>{
-    const usedDays = new Set((assignments.get(req.name)||[]).map(s=>s.day));
+    const usedDays = new Set([...assignments.get(req.name), ...(fixedByName.get(req.name)||[])].map(s=>s.day));
     return (req.slots||[]).filter(s=>
       !isBlk(s.day,s.hour) &&
       !globalTaken.some(t=>t.day===s.day&&t.hour===s.hour) &&
@@ -1045,6 +1055,7 @@ function optimalAssign(requests, fixedTaken){
   // ── 1단계: 모든 회원 1회씩 보장 (제약 많은 순)
   const phase1 = byConstraint(requests);
   for(const req of phase1){
+    if(fixedByName.has(req.name)) continue;
     const avail = getAvail(req);
     if(avail.length===0) continue;
     const slot = leastContested(avail, requests);
@@ -1060,7 +1071,7 @@ function optimalAssign(requests, fixedTaken){
       const got=assignments.get(r.name);
       const usedDays=new Set(got.map(s=>s.day));
       // 아직 희망 횟수 못 채웠고, 새로운 요일에 가능한 슬롯이 있어야 함
-      return got.length<r.wantSessions && getAvail(r).some(s=>!usedDays.has(s.day));
+      return got.length+(fixedByName.get(r.name)?.length||0)<r.wantSessions && getAvail(r).some(s=>!usedDays.has(s.day));
     }));
     for(const req of needMore){
       const got = assignments.get(req.name);
@@ -1087,7 +1098,7 @@ function leastContested(avail, allRequests){
 
 
 function showResult(name,slots,reduced){
-  document.getElementById('m3-title').innerHTML=`${name} 회원님,<br>AI 예상 스케줄이 배정됐어요`;
+  document.getElementById('m3-title').innerHTML=`${escapeHtml(name)} 회원님,<br>자동 배정 초안이 나왔어요`;
   document.getElementById('m3-sub').innerHTML=(reduced?'스케줄 사정으로 일부만 배정됐어요.<br>':'')
     +'예상 스케줄은 다른 회원과의 조율에 따라 변경될 수 있어요.<br><span style="color:var(--accent);font-weight:700;">일요일 저녁 이후 이 링크에서 확정 시간표를 확인해 주세요.</span>';
   const el=document.getElementById('m3-slots');
@@ -1151,7 +1162,7 @@ function adminGlobalReassign(){
     requestAnimationFrame(()=>requestAnimationFrame(()=>{
       setTimeout(()=>setStatus('기존 예상 배정 초기화 중...',''),300);
       setTimeout(()=>setStatus('제약 조건 분석 중...','가능 시간이 적은 회원 우선 정렬'),700);
-      setTimeout(()=>setStatus('최적 배정 계산 중...','전체 회원 동시 조율'),1100);
+      setTimeout(()=>setStatus('배정 계산 중...','전체 회원 동시 조율'),1100);
 
       setTimeout(()=>{
         try{
@@ -1168,11 +1179,11 @@ function adminGlobalReassign(){
             const req=targets.find(r=>r.name===name);
             if(!req) continue;
             picked.forEach(s=>S.confirmed.push({name,day:s.day,hour:s.hour,weekOffset:0,aiAssigned:true}));
-            req.assignedSlots=picked;
-            req.reduced=picked.length<req.wantSessions;
+            req.assignedSlots=S.confirmed.filter(slot=>slot.name===name);
+            req.reduced=req.assignedSlots.length<req.wantSessions;
             req.status='ai_assigned';
             req.aiReasons=[];req.aiSkipped=[];
-            const after=picked.map(s=>`${s.day}-${s.hour}`).sort().join(',');
+            const after=req.assignedSlots.map(s=>`${s.day}-${s.hour}`).sort().join(',');
             results.push({name,slots:picked,reduced:req.reduced,changed:before.get(name)!==after});
           }
           const changedCount=results.filter(r=>r.changed).length;
@@ -1184,7 +1195,7 @@ function adminGlobalReassign(){
             hideOverlay();
             showToast(changedCount>0
               ?`✓ ${changedCount}명 배정 변경됨${reducedCount?` · ⚠ ${reducedCount}명 슬롯 부족`:''}`
-              :`변경 없음 — 이미 최적 배정 상태예요`
+              :`재배정 결과가 기존 배정과 같아요`
             , changedCount>0?'ok':'err');
           },900);
         }catch(e){
@@ -1267,9 +1278,9 @@ function renderTbl(){
         const tc=isOT?'var(--blue)':'#ff9f40';
         h+=`<td><div class="cell-en" style="background:${bg};border-color:${bc};cursor:pointer;overflow:hidden;"
           onclick="removeSpecialSlot(${d},${hr})"
-          title="${sp.type} (${sp.name||''}) — 클릭: 삭제">
-          <div class="cell-nm" style="font-size:9px;color:${tc};overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${sp.name||''}</div>
-          <div class="cell-tag" style="font-size:8px;color:${tc};">${sp.type}</div>
+          title="${escapeHtml(sp.type)} (${escapeHtml(sp.name||'')}) — 클릭: 삭제">
+          <div class="cell-nm" style="font-size:9px;color:${tc};overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(sp.name||'')}</div>
+          <div class="cell-tag" style="font-size:8px;color:${tc};">${escapeHtml(sp.type)}</div>
         </div></td>`;
         return;
       }
@@ -1288,13 +1299,13 @@ function renderTbl(){
         const style=isFinal?'':'opacity:.65;border-style:dashed;';
         const tooltip=isFinal?'클릭: 확정 취소 / 길게: 수정·삭제':'클릭: 확정 / 길게: 수정·삭제';
         h+=`<td><div class="${cls}" style="${style}-webkit-user-select:none;user-select:none;"
-          onclick="toggleConf('${e.name}',${d},${hr})"
-          oncontextmenu="event.preventDefault();openCellMenu('${e.name}',${d},${hr})"
-          ontouchstart="cellLongPress('${e.name}',${d},${hr},event)"
+          onclick="toggleConf(${escapeHtml(JSON.stringify(e.name))},${d},${hr})"
+          oncontextmenu="event.preventDefault();openCellMenu(${escapeHtml(JSON.stringify(e.name))},${d},${hr})"
+          ontouchstart="cellLongPress(${escapeHtml(JSON.stringify(e.name))},${d},${hr},event)"
           ontouchend="cellCancelLong()"
           ontouchmove="cellCancelLong()"
           title="${tooltip}">
-          <div class="cell-nm">${e.name}</div>
+          <div class="cell-nm">${escapeHtml(e.name)}</div>
           <div class="cell-tag" style="font-size:9px;color:${isFinal?'rgba(0,0,0,.5)':'var(--muted)'};">${isFinal?'확정':'예상'}</div>
         </div></td>`;
       } else {
@@ -1448,7 +1459,7 @@ function openSlotAssign(day, hour){
     const nameDiv=document.createElement('div');
     nameDiv.style.cssText='min-width:0;';
     const req=S.requests.find(r=>r.name===m.name);
-    nameDiv.innerHTML=`<div style="font-size:13px;font-weight:600;color:var(--text);">${m.name}</div>`
+    nameDiv.innerHTML=`<div style="font-size:13px;font-weight:600;color:var(--text);">${escapeHtml(m.name)}</div>`
       +(isRequested?`<div style="font-size:11px;color:var(--accent);">이 시간 신청함</div>`
         :`<div style="font-size:11px;color:var(--muted);">${req?'다른 시간 신청':'신청 없음'}</div>`);
     left.appendChild(avatar);left.appendChild(nameDiv);
@@ -1494,8 +1505,11 @@ function openSlotAssign(day, hour){
 }
 
 function doSlotAssign(name, day, hour){
-  if(S.confirmed.some(c=>c.name===name&&c.day===day&&c.hour===hour)){
-    showToast('이미 배정된 슬롯이에요','err');return;
+  if(isBlk(day,hour)||S.confirmed.some(c=>c.day===day&&c.hour===hour)){
+    showToast('배정할 수 없는 시간이에요','err');return;
+  }
+  if(S.confirmed.some(c=>c.name===name&&c.day===day)){
+    showToast('이 회원은 같은 요일에 이미 수업이 있어요','err');return;
   }
   S.confirmed.push({name,day,hour,weekOffset:0,finalConfirmed:true});
   const req=S.requests.find(r=>r.name===name);
@@ -1596,7 +1610,7 @@ function renderMems(){
   if(notApplied.length){
     const banner=document.createElement('div');
     banner.style.cssText='background:rgba(255,77,109,.08);border:1px solid rgba(255,77,109,.2);border-radius:10px;padding:10px 14px;margin-bottom:12px;';
-    banner.innerHTML=`<div style="font-size:12px;font-weight:700;color:var(--red);margin-bottom:4px;">⚠️ 미신청 회원 ${notApplied.length}명</div><div style="font-size:12px;color:var(--muted);">${notApplied.map(m=>m.name).join(', ')}</div>`;
+    banner.innerHTML=`<div style="font-size:12px;font-weight:700;color:var(--red);margin-bottom:4px;">⚠️ 미신청 회원 ${notApplied.length}명</div><div style="font-size:12px;color:var(--muted);">${notApplied.map(m=>escapeHtml(m.name)).join(', ')}</div>`;
     el.appendChild(banner);
   }
 
@@ -1611,6 +1625,7 @@ function renderMems(){
     else if(finalConf.length>0 && aiConf.length>0){sc='s-wait';st=`${finalConf.length}확정 / ${aiConf.length}예상`;}
     else if(aiConf.length>0){sc='s-wait';st=`${aiConf.length}개 예상`;}
     else if(pend){sc='s-wait';st='대기 중';}
+    else if(hasApplied){sc='s-wait';st='조율 필요';}
     else{sc='s-none';st='미신청';}  // 4번: '신청 없음' → '미신청'
 
     const d=document.createElement('div');d.className='m-card';
@@ -1619,9 +1634,9 @@ function renderMems(){
     let confirmBtnHtml='';
     if(!delMode){
       if(aiConf.length>0){
-        confirmBtnHtml=`<button class="btn btn-green" style="padding:5px 10px;font-size:11px;" onclick="confirmMember('${m.name}')">확정</button>`;
+        confirmBtnHtml=`<button class="btn btn-green" style="padding:5px 10px;font-size:11px;" onclick="confirmMember(${escapeHtml(JSON.stringify(m.name))})">확정</button>`;
       } else if(finalConf.length>0){
-        confirmBtnHtml=`<button class="btn btn-ghost" style="padding:5px 10px;font-size:11px;color:var(--muted);" onclick="unconfirmMember('${m.name}')">확정 취소</button>`;
+        confirmBtnHtml=`<button class="btn btn-ghost" style="padding:5px 10px;font-size:11px;color:var(--muted);" onclick="unconfirmMember(${escapeHtml(JSON.stringify(m.name))})">확정 취소</button>`;
       }
     }
 
@@ -1629,9 +1644,9 @@ function renderMems(){
     const wantSessions=req?req.wantSessions:null;
 
     d.innerHTML=`
-      <div class="m-av" style="${!hasApplied?'background:var(--red-dim);border-color:rgba(255,77,109,.3);color:var(--red);':''}">${m.name[0]}</div>
+      <div class="m-av" style="${!hasApplied?'background:var(--red-dim);border-color:rgba(255,77,109,.3);color:var(--red);':''}">${escapeHtml(m.name[0])}</div>
       <div class="m-info">
-        <div class="m-name">${m.name}${wantSessions?`<span style="font-size:11px;font-weight:400;color:var(--muted);margin-left:6px;">주 ${wantSessions}회 신청</span>`:''}</div>
+        <div class="m-name">${escapeHtml(m.name)}${wantSessions?`<span style="font-size:11px;font-weight:400;color:var(--muted);margin-left:6px;">주 ${wantSessions}회 신청</span>`:''}</div>
         <div class="m-times">${timeStr}</div>
       </div>
       <span class="m-status ${sc}">${st}</span>
@@ -1676,7 +1691,7 @@ function openMemDetail(name){
     html+=`<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:20px;">
       <div style="background:var(--surface2);border:1px solid var(--border);border-radius:8px;padding:8px 14px;font-size:13px;">희망 <strong style="color:var(--accent);">${req.wantSessions}회</strong>/주</div>
       ${req.note
-        ?`<div style="background:var(--surface2);border:1px solid var(--border);border-radius:8px;padding:8px 14px;font-size:13px;color:var(--muted);">📝 ${req.note}</div>`
+        ?`<div style="background:var(--surface2);border:1px solid var(--border);border-radius:8px;padding:8px 14px;font-size:13px;color:var(--muted);">📝 ${escapeHtml(req.note)}</div>`
         :`<div style="background:var(--surface2);border:1px solid var(--border);border-radius:8px;padding:8px 14px;font-size:13px;color:var(--dim);">특이사항 없음</div>`}
     </div>`;
 
@@ -1707,9 +1722,9 @@ function openMemDetail(name){
       html+=`</div>`;
     }
 
-    // ── 3. AI 예상 배정 결과
+    // ── 3. 자동 배정 초안 결과
     if(req.assignedSlots&&req.assignedSlots.length){
-      html+=`<div style="font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.07em;margin-bottom:8px;">AI 예상 배정</div>`;
+      html+=`<div style="font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.07em;margin-bottom:8px;">자동 배정 초안</div>`;
       html+=`<div style="background:var(--surface2);border:1px solid var(--border);border-radius:10px;padding:12px 14px;margin-bottom:12px;">`;
       req.assignedSlots.sort((a,b)=>a.day-b.day||a.hour-b.hour).forEach(s=>{
         const isFinal=conf.some(c=>c.day===s.day&&c.hour===s.hour&&c.finalConfirmed);
@@ -1825,14 +1840,14 @@ function resetWeekData(){
 // ════════ SEND ════════
 function openSend(){
   if(!S.confirmed.length){showToast('배정된 수업이 없어요','err');return;}
-  const byM={};
+  const byM=Object.create(null);
   S.confirmed.forEach(c=>{if(!byM[c.name])byM[c.name]=[];byM[c.name].push(c);});
   let h='';
   Object.entries(byM).forEach(([name,slots])=>{
     const hasPending=slots.some(s=>!s.finalConfirmed);
     h+=`<div style="margin-bottom:12px;">
       <div style="display:flex;align-items:center;gap:8px;margin-bottom:5px;">
-        <span style="font-weight:700;font-size:14px;">${name}님</span>
+        <span style="font-weight:700;font-size:14px;">${escapeHtml(name)}님</span>
         ${hasPending?`<span style="font-size:11px;color:var(--yellow);background:rgba(255,209,102,.1);border:1px solid rgba(255,209,102,.3);padding:2px 7px;border-radius:100px;">예상 포함</span>`:''}
       </div>
       ${slots.slice().sort((a,b)=>a.day-b.day||a.hour-b.hour).map(s=>`
